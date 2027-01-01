@@ -9,14 +9,28 @@ public class Avatar {
     private final String color;
     private final double x;
     private final double y;
+    private final String seatedTableId;
+    private final String profileUsername;
 
     public Avatar(String id, String clientId, String displayName, String color, double x, double y) {
+        this(id, clientId, displayName, color, x, y, null);
+    }
+
+    public Avatar(String id, String clientId, String displayName, String color, double x, double y,
+                  String seatedTableId) {
+        this(id, clientId, displayName, color, x, y, seatedTableId, null);
+    }
+
+    public Avatar(String id, String clientId, String displayName, String color, double x, double y,
+                  String seatedTableId, String profileUsername) {
         this.id = id;
         this.clientId = clientId;
         this.displayName = displayName;
         this.color = color;
         this.x = x;
         this.y = y;
+        this.seatedTableId = seatedTableId;
+        this.profileUsername = profileUsername;
     }
 
     public String getId() {
@@ -43,6 +57,14 @@ public class Avatar {
         return y;
     }
 
+    public String getSeatedTableId() {
+        return seatedTableId;
+    }
+
+    public String getProfileUsername() {
+        return profileUsername;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -57,11 +79,13 @@ public class Avatar {
                 && Objects.equals(id, avatar.id)
                 && Objects.equals(clientId, avatar.clientId)
                 && Objects.equals(displayName, avatar.displayName)
-                && Objects.equals(color, avatar.color);
+                && Objects.equals(color, avatar.color)
+                && Objects.equals(seatedTableId, avatar.seatedTableId)
+                && Objects.equals(profileUsername, avatar.profileUsername);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, clientId, displayName, color, x, y);
+        return Objects.hash(id, clientId, displayName, color, x, y, seatedTableId, profileUsername);
     }
 }
