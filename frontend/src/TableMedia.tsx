@@ -23,6 +23,7 @@ type CallParticipant = {
 }
 
 const EMPTY_MEDIA: TableMediaSnapshot = { images: [] }
+const AUDIO_JITTER_BUFFER_TARGET_MS = 120
 
 export function TableMedia({
   roomId,
@@ -377,14 +378,13 @@ export function TableMedia({
 
 type PeerState = {
   connection: RTCPeerConnection
-  senders: Record<MediaSlot, RTCRtpSender>
-  transceivers: Record<MediaSlot, RTCRtpTransceiver>
+  senders: Partial<Record<MediaSlot, RTCRtpSender>>
+  transceivers: Partial<Record<MediaSlot, RTCRtpTransceiver>>
   pendingCandidates: RTCIceCandidateInit[]
   localCandidates: RTCIceCandidateInit[]
   receivedCandidateKeys: Set<string>
   offerRetryTimer: number | null
   offerStarted: boolean
-  renegotiationRequested: boolean
   lastRemoteOfferSdp: string | null
   answerReady: boolean
   iceCandidateErrorCode: number | null
@@ -403,7 +403,7 @@ type PeerAudioDiagnostics = {
   iceCandidateErrorCode: number | null
   iceCandidateErrorServer: 'TURN' | 'STUN' | 'other' | null
   audioSenderTrackState: MediaStreamTrackState | 'none'
-  audioSenderTrackSource: 'silence' | 'microphone' | 'none'
+  audioSenderTrackSource: 'microphone' | 'none'
   audioSenderTrackEnabled: boolean
   audioTransceiverDirection: RTCRtpTransceiverDirection
   audioCurrentDirection: RTCRtpTransceiverDirection | null
@@ -411,6 +411,8 @@ type PeerAudioDiagnostics = {
   inboundAudioReportCount: number
   audioBytesSent: number
   audioBytesReceived: number
+  inboundAudioJitterMs: number | null
+  inboundAudioPacketsLost: number
   inboundAudioLevel: number | null
   outboundAudioLevel: number | null
 }
@@ -421,7 +423,7 @@ type CallEvent = {
   participants?: CallParticipant[]
   fromParticipantId?: string
   toParticipantId?: string
-  descriptionType?: 'offer' | 'answer' | 'renegotiate'
+  descriptionType?: 'offer' | 'answer'
   sdp?: string
   candidate?: string
   sdpMid?: string | null
@@ -471,8 +473,6 @@ function TableCall({
   const participantsSubscriptionRef = useRef<StompSubscription | null>(null)
   const signalSubscriptionRef = useRef<StompSubscription | null>(null)
   const peerConnectionsRef = useRef(new Map<string, PeerState>())
-  const renegotiateRef = useRef<(() => void) | null>(null)
-  const silentAudioTrackRef = useRef<MediaStreamTrack | null>(null)
   const localTracksRef = useRef<Record<MediaSlot, MediaStreamTrack | null>>({
     microphone: null,
     camera: null,
@@ -499,27 +499,7 @@ function TableCall({
     const client = clientRef.current
     if (!isSeated || !client?.connected || connection !== 'connected') return
     const activeClient = client
-    let audioContext: AudioContext | null = null
-    let silentAudioTrack: MediaStreamTrack | null = null
-    if (joined) {
-      try {
-        audioContext = new AudioContext()
-        silentAudioTrack = audioContext.createMediaStreamDestination().stream.getAudioTracks()[0] ?? null
-        if (!silentAudioTrack) throw new Error('No silent call audio track was created.')
-      } catch (cause) {
-        if (audioContext) void audioContext.close()
-        const message = cause instanceof Error
-          ? `Could not prepare call audio: ${cause.message}`
-          : 'Could not prepare call audio.'
-        window.setTimeout(() => setError(message), 0)
-        return
-      }
-      silentAudioTrackRef.current = silentAudioTrack
-    }
     const localTracks = localTracksRef.current
-    if (silentAudioTrack && (!localTracks.microphone || localTracks.microphone.readyState === 'ended')) {
-      localTracks.microphone = silentAudioTrack
-    }
 
     const baseDestination = `/topic/rooms/${roomId}/tables/${tableId}/calls`
     const appDestination = `/app/rooms/${roomId}/tables/${tableId}/calls`
@@ -530,8 +510,8 @@ function TableCall({
     function sendSignal(
       targetParticipantId: string,
       signal: {
-        kind: 'description' | 'candidate' | 'renegotiate'
-        descriptionType?: 'offer' | 'answer' | 'renegotiate'
+        kind: 'description' | 'candidate'
+        descriptionType?: 'offer' | 'answer'
         sdp?: string
         candidate?: string
         sdpMid?: string | null
@@ -563,13 +543,9 @@ function TableCall({
       }
     }
 
-    function startOffer(peerId: string, peer: PeerState, force = false) {
-      if (participantId.localeCompare(peerId) > 0 && !force) return
-      if (peer.offerStarted || peer.connection.signalingState !== 'stable') {
-        if (force) peer.renegotiationRequested = true
-        return
-      }
-      peer.renegotiationRequested = false
+    function startOffer(peerId: string, peer: PeerState) {
+      if (participantId.localeCompare(peerId) > 0) return
+      if (peer.offerStarted || peer.connection.signalingState !== 'stable') return
       peer.offerStarted = true
       void (async () => {
         try {
@@ -617,26 +593,9 @@ function TableCall({
       })()
     }
 
-    function requestRenegotiation() {
-      for (const [peerId, peer] of peerConnections) {
-        if (participantId.localeCompare(peerId) < 0) {
-          startOffer(peerId, peer, true)
-        } else if (!sendSignal(peerId, {
-          kind: 'renegotiate',
-          descriptionType: 'renegotiate',
-        })) {
-          setError('Call signaling is not connected.')
-        }
-      }
-    }
-
-    renegotiateRef.current = requestRenegotiation
-
     function createPeer(peerId: string): PeerState {
       const existing = peerConnections.get(peerId)
       if (existing) return existing
-      const microphoneTrack = localTracks.microphone ?? silentAudioTrack
-      if (!microphoneTrack) throw new Error('The call audio track is not ready.')
       const turnUrl = import.meta.env.VITE_TURN_URL
       const turnUsername = import.meta.env.VITE_TURN_USERNAME
       const turnCredential = import.meta.env.VITE_TURN_CREDENTIAL
@@ -656,15 +615,16 @@ function TableCall({
           iceServers,
         iceTransportPolicy: import.meta.env.DEV && turnServer.length > 0 ? 'relay' : 'all',
       })
-      const transceivers: Record<MediaSlot, RTCRtpTransceiver> = {
-        microphone: peerConnection.addTransceiver(microphoneTrack, { direction: 'sendrecv' }),
-        camera: peerConnection.addTransceiver('video', { direction: 'sendrecv' }),
-        screen: peerConnection.addTransceiver('video', { direction: 'sendrecv' }),
-      }
-      const senders: Record<MediaSlot, RTCRtpSender> = {
-        microphone: transceivers.microphone.sender,
-        camera: transceivers.camera.sender,
-        screen: transceivers.screen.sender,
+      const isOfferer = participantId.localeCompare(peerId) < 0
+      const transceivers: Partial<Record<MediaSlot, RTCRtpTransceiver>> = {}
+      const senders: Partial<Record<MediaSlot, RTCRtpSender>> = {}
+      if (isOfferer) {
+        transceivers.microphone = peerConnection.addTransceiver(localTracks.microphone ?? 'audio', { direction: 'sendrecv' })
+        transceivers.camera = peerConnection.addTransceiver('video', { direction: 'sendrecv' })
+        transceivers.screen = peerConnection.addTransceiver('video', { direction: 'sendrecv' })
+        for (const slot of Object.keys(transceivers) as MediaSlot[]) {
+          senders[slot] = transceivers[slot]?.sender
+        }
       }
       const peer: PeerState = {
         connection: peerConnection,
@@ -675,7 +635,6 @@ function TableCall({
         receivedCandidateKeys: new Set(),
         offerRetryTimer: null,
         offerStarted: false,
-        renegotiationRequested: false,
         lastRemoteOfferSdp: null,
         answerReady: false,
         iceCandidateErrorCode: null,
@@ -685,7 +644,8 @@ function TableCall({
 
       for (const slot of Object.keys(senders) as MediaSlot[]) {
         const track = localTracks[slot]
-        if (track && slot !== 'microphone') void senders[slot].replaceTrack(track)
+        const sender = senders[slot]
+        if (track && sender) void sender.replaceTrack(track)
       }
 
       peerConnection.onicecandidate = (event) => {
@@ -717,6 +677,10 @@ function TableCall({
         }
       }
       peerConnection.ontrack = (event) => {
+        if (event.track.kind === 'audio' && 'jitterBufferTarget' in event.receiver) {
+          const audioReceiver = event.receiver as RTCRtpReceiver & { jitterBufferTarget: number }
+          audioReceiver.jitterBufferTarget = AUDIO_JITTER_BUFFER_TARGET_MS
+        }
         const trackStream = event.streams[0] ?? new MediaStream([event.track])
         const mediaKey = `${peerId}:${event.track.id}`
         const mediaEntry = {
@@ -759,12 +723,6 @@ function TableCall({
     async function handleSignal(event: CallEvent) {
       if (!event.fromParticipantId || event.toParticipantId !== participantId) return
       const peer = createPeer(event.fromParticipantId)
-      if (event.kind === 'signal' && event.descriptionType === 'renegotiate') {
-        if (participantId.localeCompare(event.fromParticipantId) < 0) {
-          startOffer(event.fromParticipantId, peer, true)
-        }
-        return
-      }
       if (event.descriptionType === 'answer' && peer.connection.signalingState !== 'have-local-offer') return
       if (event.descriptionType === 'offer' && event.sdp === peer.lastRemoteOfferSdp) {
         const answer = peer.connection.localDescription
@@ -797,10 +755,26 @@ function TableCall({
           for (const candidate of peer.pendingCandidates.splice(0)) {
             await peer.connection.addIceCandidate(candidate)
           }
-          if (event.descriptionType === 'answer' && peer.renegotiationRequested) {
-            startOffer(event.fromParticipantId, peer, true)
-          }
           if (event.descriptionType === 'offer') {
+            if (!peer.transceivers.microphone) {
+              const audioTransceiver = peer.connection.getTransceivers()
+                .find((transceiver) => transceiver.receiver.track.kind === 'audio' && transceiver.mid !== null)
+              const videoTransceivers = peer.connection.getTransceivers()
+                .filter((transceiver) => transceiver.receiver.track.kind === 'video' && transceiver.mid !== null)
+              if (!audioTransceiver || videoTransceivers.length < 2) {
+                throw new Error('The call offer did not include the expected audio and video channels.')
+              }
+              peer.transceivers.microphone = audioTransceiver
+              peer.transceivers.camera = videoTransceivers[0]
+              peer.transceivers.screen = videoTransceivers[1]
+              for (const slot of Object.keys(peer.transceivers) as MediaSlot[]) {
+                const transceiver = peer.transceivers[slot]
+                if (!transceiver) continue
+                transceiver.direction = 'sendrecv'
+                peer.senders[slot] = transceiver.sender
+                await transceiver.sender.replaceTrack(localTracks[slot])
+              }
+            }
             const localAnswer = await peer.connection.createAnswer()
             await peer.connection.setLocalDescription(localAnswer)
             const answer = peer.connection.localDescription
@@ -816,9 +790,6 @@ function TableCall({
               throw new Error('Call signaling is not connected.')
             }
             resendLocalCandidates(event.fromParticipantId, peer)
-            if (peer.renegotiationRequested) {
-              startOffer(event.fromParticipantId, peer, true)
-            }
           }
         } else if (event.kind === 'signal' && event.candidate) {
           const candidate: RTCIceCandidateInit = {
@@ -916,7 +887,6 @@ function TableCall({
       stateSubscription?.unsubscribe()
       signalSubscriptionRef.current?.unsubscribe()
       signalSubscriptionRef.current = null
-      if (renegotiateRef.current === requestRenegotiation) renegotiateRef.current = null
       if (joined && activeClient.connected) {
         activeClient.publish({ destination: `${appDestination}/leave`, body: '{}' })
       }
@@ -925,11 +895,6 @@ function TableCall({
         peer.connection.close()
       }
       peerConnections.clear()
-      if (silentAudioTrack) {
-        silentAudioTrack.stop()
-        if (silentAudioTrackRef.current === silentAudioTrack) silentAudioTrackRef.current = null
-      }
-      if (audioContext) void audioContext.close()
       setRemoteMedia(new Map())
     }
   }, [
@@ -958,6 +923,8 @@ function TableCall({
           [...peerConnectionsRef.current.entries()].map(async ([peerId, peer]) => {
             let audioBytesSent = 0
             let audioBytesReceived = 0
+            let inboundAudioJitterMs: number | null = null
+            let inboundAudioPacketsLost = 0
             let localCandidateCount = 0
             let remoteCandidateCount = 0
             let outboundAudioReportCount = 0
@@ -974,6 +941,8 @@ function TableCall({
               if (stat.type === 'inbound-rtp') {
                 inboundAudioReportCount += 1
                 audioBytesReceived += stat.bytesReceived ?? 0
+                inboundAudioJitterMs = typeof stat.jitter === 'number' ? stat.jitter * 1000 : null
+                inboundAudioPacketsLost += Math.max(0, stat.packetsLost ?? 0)
                 inboundAudioLevel = typeof stat.audioLevel === 'number' ? stat.audioLevel : null
               } else if (stat.type === 'outbound-rtp') {
                 outboundAudioReportCount += 1
@@ -981,7 +950,7 @@ function TableCall({
                 outboundAudioLevel = typeof stat.audioLevel === 'number' ? stat.audioLevel : null
               }
             })
-            const audioTrack = peer.senders.microphone.track
+            const audioTrack = peer.senders.microphone?.track
             return [peerId, {
               connectionState: peer.connection.connectionState,
               iceConnectionState: peer.connection.iceConnectionState,
@@ -993,21 +962,19 @@ function TableCall({
               remoteCandidateCount,
               iceCandidateErrorCode: peer.iceCandidateErrorCode,
               iceCandidateErrorServer: peer.iceCandidateErrorServer,
-              audioSenderTrackSource: audioTrack === silentAudioTrackRef.current
-                ? 'silence'
-                : audioTrack
-                  ? 'microphone'
-                  : 'none',
+              audioSenderTrackSource: audioTrack ? 'microphone' : 'none',
               audioSenderTrackState: audioTrack?.readyState ?? 'none',
               audioSenderTrackEnabled: audioTrack?.enabled ?? false,
-              audioTransceiverDirection: peer.transceivers.microphone.direction,
-              audioCurrentDirection: peer.transceivers.microphone.currentDirection,
+              audioTransceiverDirection: peer.transceivers.microphone?.direction ?? 'sendrecv',
+              audioCurrentDirection: peer.transceivers.microphone?.currentDirection ?? null,
               outboundAudioReportCount,
               inboundAudioReportCount,
               audioBytesSent,
               audioBytesReceived,
               inboundAudioLevel,
               outboundAudioLevel,
+              inboundAudioJitterMs,
+              inboundAudioPacketsLost,
             }] as const
           }),
         )
@@ -1041,9 +1008,8 @@ function TableCall({
   }, [])
 
   async function replaceTrack(slot: MediaSlot, track: MediaStreamTrack | null) {
-    const nextTrack = slot === 'microphone' ? track ?? silentAudioTrackRef.current : track
-    localTracksRef.current[slot] = nextTrack
-    await Promise.all([...peerConnectionsRef.current.values()].map((peer) => peer.senders[slot].replaceTrack(nextTrack)))
+    localTracksRef.current[slot] = track
+    await Promise.all([...peerConnectionsRef.current.values()].map((peer) => peer.senders[slot]?.replaceTrack(track)))
   }
 
   async function toggleMicrophone() {
@@ -1065,7 +1031,6 @@ function TableCall({
       await replaceTrack('microphone', track)
       setMicrophoneStream(stream)
       setMicrophoneOn(true)
-      renegotiateRef.current?.()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not access the microphone.')
     }
@@ -1262,7 +1227,9 @@ function TableCall({
                   Audio sent {formatAudioBytes(diagnostic.audioBytesSent)}
                   {' '}({formatAudioLevel(diagnostic.outboundAudioLevel)})
                   {' · '}received {formatAudioBytes(diagnostic.audioBytesReceived)}
-                  {' '}({formatAudioLevel(diagnostic.inboundAudioLevel)})
+                  {' '}({formatAudioLevel(diagnostic.inboundAudioLevel)});
+                  {' '}jitter {formatAudioJitter(diagnostic.inboundAudioJitterMs)};
+                  {' '}packets lost {diagnostic.inboundAudioPacketsLost}
                 </span>
               </div>
             )
@@ -1285,6 +1252,10 @@ function formatAudioBytes(bytes: number) {
 
 function formatAudioLevel(level: number | null) {
   return level === null ? 'level n/a' : `level ${level.toFixed(3)}`
+}
+
+function formatAudioJitter(jitterMs: number | null) {
+  return jitterMs === null ? 'n/a' : `${jitterMs.toFixed(1)} ms`
 }
 
 function StreamVideo({ stream, label, muted = false }: { stream: MediaStream; label: string; muted?: boolean }) {
@@ -1332,24 +1303,45 @@ function AudioLevelMonitor({
   onError: (cause: unknown) => void
   output?: boolean
 }) {
-  const [outputState, setOutputState] = useState<AudioContextState | 'starting'>(output ? 'starting' : 'running')
+  const [outputState, setOutputState] = useState<'starting' | 'running' | 'blocked'>(output ? 'starting' : 'running')
   const [audioLevel, setAudioLevel] = useState(0)
+  const audioElementRef = useRef<HTMLAudioElement | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
 
+  const attachAudioElement = useCallback((audioElement: HTMLAudioElement | null) => {
+    const previousAudioElement = audioElementRef.current
+    if (previousAudioElement && previousAudioElement !== audioElement) {
+      previousAudioElement.pause()
+      previousAudioElement.srcObject = null
+    }
+    audioElementRef.current = audioElement
+    if (!audioElement) return
+    audioElement.srcObject = stream
+    void audioElement.play().then(() => setOutputState('running')).catch(() => setOutputState('blocked'))
+  }, [stream])
+
   const enableOutput = useCallback(async () => {
-    const audioContext = audioContextRef.current
-    if (!audioContext) return
+    const audioElement = audioElementRef.current
+    if (!audioElement) return
     try {
-      await audioContext.resume()
-      setOutputState(audioContext.state)
-    } catch (cause) {
-      onError(cause)
+      await audioElement.play()
+      setOutputState('running')
+    } catch {
+      setOutputState('blocked')
+      return
+    }
+    const audioContext = audioContextRef.current
+    if (audioContext?.state === 'suspended') {
+      try {
+        await audioContext.resume()
+      } catch (cause) {
+        onError(cause)
+      }
     }
   }, [onError])
 
   useEffect(() => {
     let audioContext: AudioContext | null = null
-    let updateOutputState: (() => void) | null = null
     let sampleInterval = 0
     let lastLevelUpdate = 0
     let previousSpeaking = false
@@ -1359,18 +1351,11 @@ function AudioLevelMonitor({
       try {
         audioContext = new AudioContext()
         audioContextRef.current = audioContext
-        updateOutputState = () => setOutputState(audioContext?.state ?? 'closed')
         const source = audioContext.createMediaStreamSource(stream)
         const analyser = audioContext.createAnalyser()
-        const outputGain = audioContext.createGain()
         analyser.fftSize = 512
         const samples = new Uint8Array(analyser.fftSize)
-        outputGain.gain.value = output ? 1 : 0
         source.connect(analyser)
-        source.connect(outputGain)
-        outputGain.connect(audioContext.destination)
-        audioContext.addEventListener('statechange', updateOutputState)
-        updateOutputState()
         if (audioContext.state === 'suspended') await audioContext.resume()
         if (disposed) return
 
@@ -1404,7 +1389,6 @@ function AudioLevelMonitor({
       window.clearInterval(sampleInterval)
       onSpeakingChange(participantId, false)
       if (audioContext) {
-        if (updateOutputState) audioContext.removeEventListener('statechange', updateOutputState)
         if (audioContextRef.current === audioContext) audioContextRef.current = null
         if (audioContext.state !== 'closed') void audioContext.close()
       }
@@ -1414,6 +1398,7 @@ function AudioLevelMonitor({
   if (!output) return null
   return (
     <div className="call-audio-output-status">
+      <audio ref={attachAudioElement} autoPlay playsInline aria-label="Remote call audio" />
       <span>Output {outputState}; incoming level {audioLevel.toFixed(3)}</span>
       {outputState !== 'running' && (
         <button type="button" className="call-audio-enable" onClick={() => void enableOutput()}>
