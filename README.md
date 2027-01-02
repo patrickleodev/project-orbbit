@@ -8,10 +8,10 @@
 
 ## Rodar localmente
 
-1. Inicie o PostgreSQL:
+1. Inicie o PostgreSQL e o relay TURN local usado pelas chamadas:
 
    ```powershell
-   docker compose up -d db
+   docker compose up -d db turn
    ```
 
 2. Em outro terminal, inicie o backend:
@@ -34,6 +34,8 @@
    Abra http://127.0.0.1:8000. A saúde do backend e do banco fica disponível em http://localhost:8080/actuator/health.
 
 O Compose usa credenciais locais de desenvolvimento (`orbbit`/`orbbit`) e persiste os dados no volume `orbbit-postgres-data`. `docker compose down` para o banco sem apagar o volume; `docker compose down -v` também apaga os dados locais.
+
+Em desenvolvimento, o frontend usa o relay local em `127.0.0.1:3478` por TCP, pois o TURN por UDP não é acessível neste ambiente Windows/Brave. Em produção, configure `VITE_TURN_URL`, `VITE_TURN_USERNAME` e `VITE_TURN_CREDENTIAL` para um relay alcançável; não reutilize as credenciais locais.
 
 O banco guarda a presença atual dos avatares. Eles são removidos ao desconectar e a tabela é limpa quando o backend inicia para evitar avatares órfãos após uma queda. O cadastro de contas e perfis públicos também fica no PostgreSQL; o histórico de movimentos não é salvo.
 

@@ -44,6 +44,9 @@ public class SecurityConfig {
                 .userDetailsService(userDetailsService)
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers(HttpMethod.PATCH, "/api/profiles/me").authenticated()
+                        .requestMatchers("/api/friends/**", "/api/messages/**").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/rooms/*/tables/*/images/**").authenticated()
+                        .requestMatchers(HttpMethod.DELETE, "/api/rooms/*/tables/*/images/**").authenticated()
                         .requestMatchers("/api/auth/**", "/api/profiles/**", "/api/rooms/**",
                                 "/ws/**", "/actuator/health").permitAll()
                         .anyRequest().permitAll())

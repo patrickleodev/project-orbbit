@@ -9,4 +9,10 @@ public interface RoomAvatarRepository extends JpaRepository<RoomAvatarEntity, St
     List<RoomAvatarEntity> findAllByRoomIdOrderByDisplayNameAsc(String roomId);
 
     Optional<RoomAvatarEntity> findBySessionIdAndRoomId(String sessionId, String roomId);
+
+    Optional<RoomAvatarEntity> findByRoomIdAndSeatedTableIdAndProfileUsername(
+            String roomId,
+            String seatedTableId,
+            String profileUsername
+    );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { apiGet, apiMutate, type PublicProfile } from './api'
+import { apiGet, apiMutate, type FriendshipState, type PublicProfile } from './api'
 
 type AuthPageProps = {
   mode: 'login' | 'register'
@@ -113,6 +113,9 @@ export function ProfilePage({ username: routeUsername }: { username?: string }) 
   const [displayName, setDisplayName] = useState('')
   const [bio, setBio] = useState('')
   const [error, setError] = useState('')
+  const [friendshipState, setFriendshipState] = useState<FriendshipState | null>(null)
+  const [friendshipForUsername, setFriendshipForUsername] = useState('')
+  const [friendshipLoading, setFriendshipLoading] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -136,6 +139,25 @@ export function ProfilePage({ username: routeUsername }: { username?: string }) 
     return () => { active = false }
   }, [username])
 
+  useEffect(() => {
+    let active = true
+    if (!currentUser || currentUser.username === username) return () => { active = false }
+
+    apiGet<FriendshipState>(`/friends/with/${encodeURIComponent(username)}`)
+      .then((state) => {
+        if (active) {
+          setFriendshipState(state)
+          setFriendshipForUsername(username)
+        }
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          setError(cause instanceof Error ? cause.message : 'Could not load friendship status.')
+        }
+      })
+    return () => { active = false }
+  }, [currentUser, username])
+
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError('')
@@ -151,6 +173,24 @@ export function ProfilePage({ username: routeUsername }: { username?: string }) 
       setError(cause instanceof Error ? cause.message : 'Could not save your profile.')
     }
   }
+
+  async function updateFriendship(path: string, method: 'POST' | 'DELETE') {
+    setFriendshipLoading(true)
+    setError('')
+    try {
+      const state = await apiMutate<FriendshipState>(path, method)
+      if (state) {
+        setFriendshipState(state)
+        setFriendshipForUsername(username)
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update this friendship.')
+    } finally {
+      setFriendshipLoading(false)
+    }
+  }
+
+  const activeFriendshipState = friendshipForUsername === username ? friendshipState : null
 
   return (
     <main className="app-shell account-page">
@@ -203,6 +243,62 @@ export function ProfilePage({ username: routeUsername }: { username?: string }) 
                 <button type="button" className="profile-edit-button" onClick={() => setEditing(true)}>
                   Edit profile
                 </button>
+              )}
+              {currentUser && currentUser.username !== profile.username && (
+                <div className="profile-actions social-profile-actions">
+                  {activeFriendshipState?.status === 'none' && (
+                    <button
+                      type="button"
+                      className="profile-edit-button"
+                      disabled={friendshipLoading}
+                      onClick={() => updateFriendship(`/friends/${encodeURIComponent(profile.username)}/requests`, 'POST')}
+                    >
+                      Send friend request
+                    </button>
+                  )}
+                  {activeFriendshipState?.status === 'incoming' && (
+                    <>
+                      <button
+                        type="button"
+                        className="profile-edit-button"
+                        disabled={friendshipLoading}
+                        onClick={() => updateFriendship(`/friends/${encodeURIComponent(profile.username)}/accept`, 'POST')}
+                      >
+                        Accept request
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={friendshipLoading}
+                        onClick={() => updateFriendship(`/friends/${encodeURIComponent(profile.username)}/decline`, 'POST')}
+                      >
+                        Decline
+                      </button>
+                    </>
+                  )}
+                  {activeFriendshipState?.status === 'outgoing' && (
+                    <span className="friendship-note">Friend request sent</span>
+                  )}
+                  {activeFriendshipState?.status === 'friends' && (
+                    <>
+                      <Link
+                        className="profile-edit-button"
+                        to={`/messages/${encodeURIComponent(profile.username)}`}
+                      >
+                        Message
+                      </Link>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={friendshipLoading}
+                        onClick={() => updateFriendship(`/friends/${encodeURIComponent(profile.username)}`, 'DELETE')}
+                      >
+                        Remove friend
+                      </button>
+                    </>
+                  )}
+                  {!activeFriendshipState && <span className="friendship-note">Loading friendship…</span>}
+                </div>
               )}
             </>
           )}

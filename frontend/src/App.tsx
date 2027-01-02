@@ -3,6 +3,8 @@ import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 're
 import { BrowserRouter, Link, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AuthPage, NotFoundPage, ProfilePage } from './AccountPages'
 import { apiGet, apiMutate, type PublicProfile } from './api'
+import { FriendsPage, PrivateChatPage } from './SocialPages'
+import { TableMedia } from './TableMedia'
 import './App.css'
 
 const WS_URL = import.meta.env.VITE_WS_URL
@@ -33,6 +35,17 @@ type Avatar = {
   y: number
   seatedTableId: string | null
   profileUsername: string | null
+}
+
+type CallParticipant = {
+  participantId: string
+  displayName: string
+  color: string
+}
+
+type CallRosterEvent = {
+  kind: 'state'
+  participants?: CallParticipant[]
 }
 
 type Guest = Omit<Avatar, 'id' | 'seatedTableId' | 'profileUsername'>
@@ -92,8 +105,10 @@ function HomePage({
   const [guest] = useState(createGuest)
   const [currentUser, setCurrentUser] = useState<PublicProfile | null>(null)
   const [avatars, setAvatars] = useState<Avatar[]>([])
+  const [callRosters, setCallRosters] = useState<Record<string, CallParticipant[]>>({})
   const [chatState, setChatState] = useState<TableChatState>({ tableKey: null, messages: [] })
   const [messageDraft, setMessageDraft] = useState('')
+  const [pendingTable, setPendingTable] = useState<TopicTable | null>(null)
   const [connection, setConnection] = useState<'connecting' | 'connected' | 'reconnecting' | 'error'>('connecting')
   const [error, setError] = useState('')
   const clientRef = useRef<Client | null>(null)
@@ -110,6 +125,7 @@ function HomePage({
   const currentAvatar = avatars.find((avatar) =>
     avatar.clientId === guest.clientId || avatar.profileUsername === currentUser?.username,
   )
+  const roomPresenceReady = Boolean(currentAvatar)
   const isSeatedAtSelectedTable = Boolean(
     selectedTable && currentAvatar?.seatedTableId === selectedTable.id,
   )
@@ -142,6 +158,7 @@ function HomePage({
         seatRequestRef.current = null
         setConnection('reconnecting')
         setAvatars([])
+        setCallRosters({})
       },
       onStompError: (frame) => {
         setConnection('error')
@@ -191,6 +208,50 @@ function HomePage({
       roomSubscriptionRef.current = null
     }
   }, [connection, guest, selectedRoom])
+
+  useEffect(() => {
+    if (!selectedRoom || !roomPresenceReady || connection !== 'connected') return
+
+    const client = clientRef.current
+    if (!client?.connected) return
+
+    const subscriptions: StompSubscription[] = []
+    selectedRoom.tables.forEach((table) => {
+      const tableKey = `${selectedRoom.id}/${table.id}`
+      const destination = `/topic/rooms/${selectedRoom.id}/tables/${table.id}/calls`
+      const requestId = crypto.randomUUID()
+      let receivedLiveUpdate = false
+      const applyCallState = (body: string) => {
+        const event = JSON.parse(body) as CallRosterEvent
+        setCallRosters((current) => ({
+          ...current,
+          [tableKey]: event.participants ?? [],
+        }))
+      }
+
+      subscriptions.push(client.subscribe(destination, (message) => {
+        try {
+          receivedLiveUpdate = true
+          applyCallState(message.body)
+        } catch {
+          setError('A table sent an unreadable call roster.')
+        }
+      }))
+      subscriptions.push(client.subscribe(`${destination}/state/${requestId}`, (message) => {
+        try {
+          if (!receivedLiveUpdate) applyCallState(message.body)
+        } catch {
+          setError('A table sent an unreadable call snapshot.')
+        }
+      }))
+      client.publish({
+        destination: `/app/rooms/${selectedRoom.id}/tables/${table.id}/calls/state`,
+        body: JSON.stringify({ requestId }),
+      })
+    })
+
+    return () => subscriptions.forEach((subscription) => subscription.unsubscribe())
+  }, [connection, roomPresenceReady, selectedRoom])
 
   useEffect(() => {
     if (!selectedRoom || !selectedTable || connection !== 'connected') {
@@ -296,7 +357,7 @@ function HomePage({
     })
   }
 
-  function sitAtTable(table: TopicTable) {
+  function enterTable(table: TopicTable) {
     const client = clientRef.current
     if (!client?.connected || !selectedRoom) {
       setError('The room connection is not ready yet.')
@@ -307,6 +368,22 @@ function HomePage({
     navigate(`/${selectedRoom.id}/${table.id}`)
   }
 
+  function confirmTableEntry() {
+    if (!pendingTable) return
+    const table = pendingTable
+    setPendingTable(null)
+    enterTable(table)
+  }
+
+  useEffect(() => {
+    if (!pendingTable) return
+    function closeOnEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') setPendingTable(null)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [pendingTable])
+
   function leaveRoom() {
     if (clientRef.current?.connected && selectedRoom) {
       clientRef.current.publish({
@@ -315,6 +392,7 @@ function HomePage({
       })
     }
     setAvatars([])
+    setCallRosters({})
     navigate('/')
   }
 
@@ -330,6 +408,7 @@ function HomePage({
 
   function enterRoom(roomId: string) {
     setAvatars([])
+    setCallRosters({})
     navigate(`/${roomId}`)
   }
 
@@ -370,6 +449,7 @@ function HomePage({
           {currentUser ? (
             <nav className="account-nav" aria-label="Account">
               <Link to={`/${currentUser.username}`}>{currentUser.displayName}</Link>
+              <Link to="/friends">Friends</Link>
               <button type="button" onClick={logOut}>Log out</button>
             </nav>
           ) : (
@@ -428,18 +508,17 @@ function HomePage({
           </div>
           <div className="table-view-layout">
             <main className="table-main-content">
-              <section className="shared-screen" aria-label="Main table screen">
-                <div className="shared-screen-stage">
-                  <span className="shared-screen-icon" aria-hidden="true">✦</span>
-                  <strong>Shared table screen</strong>
-                  <span>Images, notes, and shared content will appear here.</span>
-                </div>
-                <div className="shared-screen-details">
-                  <p className="map-kicker">{selectedRoom.name}</p>
-                  <h2>{selectedTable.name}</h2>
-                  <p>{selectedTable.description}</p>
-                </div>
-              </section>
+              <TableMedia
+                key={`${selectedRoom.id}/${selectedTable.id}`}
+                roomId={selectedRoom.id}
+                tableId={selectedTable.id}
+                isSeated={isSeatedAtSelectedTable}
+                canShareMedia={Boolean(currentUser) && isSeatedAtSelectedTable}
+                participantName={currentAvatar?.displayName ?? currentUser?.displayName ?? guest.displayName}
+                participantColor={currentAvatar?.color ?? currentUser?.avatarColor ?? guest.color}
+                clientRef={clientRef}
+                connection={connection}
+              />
             </main>
             <aside className="table-chat">
               <div className="table-chat-heading">
@@ -528,6 +607,9 @@ function HomePage({
                   <span>make yourself at home</span>
                 </div>
                 {selectedRoom.tables.map((table) => (
+                  (() => {
+                    const roster = callRosters[`${selectedRoom.id}/${table.id}`] ?? []
+                    return (
                   <button
                     type="button"
                     key={table.id}
@@ -535,16 +617,33 @@ function HomePage({
                     style={{ left: `${table.x}%`, top: `${table.y}%` }}
                     onClick={(event) => {
                       event.stopPropagation()
-                      sitAtTable(table)
+                      setPendingTable(table)
                     }}
-                    aria-label={`Sit at ${table.name}`}
+                    aria-label={`Preview ${table.name}${roster.length > 0 ? `, ${roster.length} students in call` : ''}`}
                     title={table.description}
                   >
                     <span className="topic-table-mark" aria-hidden="true">✦</span>
                     <span className="topic-table-name">{table.name}</span>
+                    {roster.length > 0 && (
+                      <span className="topic-table-callers" aria-hidden="true">
+                        {roster.slice(0, 3).map((participant) => (
+                          <span
+                            className="topic-table-caller"
+                            key={participant.participantId}
+                            style={{ backgroundColor: participant.color }}
+                            title={participant.displayName}
+                          >
+                            {participant.displayName.slice(0, 1).toUpperCase()}
+                          </span>
+                        ))}
+                        {roster.length > 3 && <span className="topic-table-caller-overflow">+{roster.length - 3}</span>}
+                      </span>
+                    )}
                   </button>
+                    )
+                  })()
                 ))}
-                {avatars.map((avatar) => (
+                {avatars.filter((avatar) => !avatar.seatedTableId).map((avatar) => (
                   (() => {
                     const isYou = avatar.clientId === guest.clientId
                       || avatar.profileUsername === currentUser?.username
@@ -561,7 +660,7 @@ function HomePage({
                       <button
                         type="button"
                         key={avatar.id}
-                        className={`avatar avatar--profile ${isYou ? 'avatar--you' : ''} ${avatar.seatedTableId ? 'avatar--seated' : ''}`}
+                        className={`avatar avatar--profile ${isYou ? 'avatar--you' : ''}`}
                         style={{ left: `${avatar.x}%`, top: `${avatar.y}%` }}
                         aria-label={`View ${avatar.displayName}'s profile${isYou ? ', you' : ''}`}
                         onClick={(event) => {
@@ -575,7 +674,7 @@ function HomePage({
                   <button
                     type="button"
                     key={avatar.id}
-                    className={`avatar ${isYou ? 'avatar--you' : ''} ${avatar.seatedTableId ? 'avatar--seated' : ''}`}
+                    className={`avatar ${isYou ? 'avatar--you' : ''}`}
                     style={{ left: `${avatar.x}%`, top: `${avatar.y}%` }}
                     aria-label={`${avatar.displayName}${isYou ? ', you' : ''}`}
                     onClick={(event) => event.stopPropagation()}
@@ -587,7 +686,7 @@ function HomePage({
                 ))}
                 <div className="map-hint">
                   <span aria-hidden="true">↗</span>
-                  Click the floor to move or a table to join
+                  Click the floor to move or a table to preview
                 </div>
               </div>
               <p className="map-footnote">The room updates live for everyone here.</p>
@@ -604,10 +703,34 @@ function HomePage({
               <ul className="topic-list">
                 {selectedRoom.tables.map((table) => (
                   <li key={table.id}>
-                    <button type="button" className="topic-list-item" onClick={() => sitAtTable(table)}>
+                    <button type="button" className="topic-list-item" onClick={() => setPendingTable(table)}>
                       <strong>{table.name}</strong>
+                      {(callRosters[`${selectedRoom.id}/${table.id}`] ?? []).length > 0 && (
+                        <span className="topic-list-call-roster" aria-label="Students currently in the call">
+                          {(callRosters[`${selectedRoom.id}/${table.id}`] ?? []).slice(0, 5).map((participant) => (
+                            <span
+                              className="topic-list-call-avatar"
+                              key={participant.participantId}
+                              style={{ backgroundColor: participant.color }}
+                              title={participant.displayName}
+                              aria-label={participant.displayName}
+                              role="img"
+                            >
+                              {participant.displayName.slice(0, 1).toUpperCase()}
+                            </span>
+                          ))}
+                          {(callRosters[`${selectedRoom.id}/${table.id}`] ?? []).length > 5 && (
+                            <span className="topic-list-call-overflow">
+                              +{(callRosters[`${selectedRoom.id}/${table.id}`] ?? []).length - 5}
+                            </span>
+                          )}
+                          <span className="topic-list-call-count">
+                            {(callRosters[`${selectedRoom.id}/${table.id}`] ?? []).length} in call
+                          </span>
+                        </span>
+                      )}
                       <span>{table.description}</span>
-                      <span className="topic-list-action">Join table →</span>
+                      <span className="topic-list-action">Preview table →</span>
                     </button>
                   </li>
                 ))}
@@ -615,6 +738,55 @@ function HomePage({
             </aside>
           </section>
         </section>
+      )}
+
+      {pendingTable && selectedRoom && (
+        <div
+          className="table-confirm-backdrop"
+          onClick={() => setPendingTable(null)}
+        >
+          <section
+            className="table-confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="table-confirm-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <p className="map-kicker">JOIN TABLE</p>
+            <h2 id="table-confirm-title">{pendingTable.name}</h2>
+            <p className="table-confirm-description">{pendingTable.description}</p>
+            <p className="table-confirm-voice-note">
+              You’ll automatically join this table’s voice call. Your microphone and camera will stay off.
+            </p>
+            {(callRosters[`${selectedRoom.id}/${pendingTable.id}`] ?? []).length > 0 && (
+              <div className="table-confirm-callers">
+                <strong>In the call</strong>
+                <div className="topic-list-call-roster">
+                  {(callRosters[`${selectedRoom.id}/${pendingTable.id}`] ?? []).map((participant) => (
+                    <span
+                      className="topic-list-call-avatar"
+                      key={participant.participantId}
+                      style={{ backgroundColor: participant.color }}
+                      title={participant.displayName}
+                      aria-label={participant.displayName}
+                      role="img"
+                    >
+                      {participant.displayName.slice(0, 1).toUpperCase()}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="table-confirm-actions">
+              <button type="button" className="secondary-button" onClick={() => setPendingTable(null)}>
+                Cancel
+              </button>
+              <button type="button" onClick={confirmTableEntry} autoFocus>
+                Enter table
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {error && <p className="error-message" role="alert">{error}</p>}
@@ -691,6 +863,8 @@ function AppRoutes() {
       />
       <Route path="/login" element={<AuthPage mode="login" />} />
       <Route path="/register" element={<AuthPage mode="register" />} />
+      <Route path="/friends" element={<FriendsPage />} />
+      <Route path="/messages/:username" element={<PrivateChatPage />} />
       <Route
         path="/:roomName/:tableName?"
         element={
